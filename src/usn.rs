@@ -66,6 +66,7 @@ const RELEVANT_REASONS: u32 = R_DATA_OVERWRITE
     | R_REPARSE_POINT_CHANGE
     | R_STREAM_CHANGE;
 
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 const FILETIME_UNIX_EPOCH_MS: i64 = 11_644_473_600_000;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_JOURNAL_NOT_ACTIVE: u32 = 1179;
@@ -114,13 +115,40 @@ pub struct FileChange {
     pub kind: ChangeKind,
 }
 
+/// Space in one folder (parent directory) touched during the period.
+#[derive(Clone, Debug)]
+pub struct FolderSummary {
+    pub folder: String,
+    /// Current size of files created inside the period (best sign of new space).
+    pub new_bytes: u64,
+    pub new_files: u64,
+    /// Current size of existing files that grew inside the period.
+    pub grown_bytes: u64,
+    /// Current size of every changed file in this folder.
+    pub total_bytes: u64,
+    pub files: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct ScanResult {
     pub start_ms: i64,
     pub end_ms: i64,
     pub total_bytes: u64,
     pub files: Vec<FileChange>,
-    /// Files that were deleted, or that no longer exist, during the period.
+    /// Current size of files created inside the period.
+    pub new_bytes: u64,
+    pub new_files: u64,
+    /// Current size of existing files that got bigger inside the period.
+    pub grown_bytes: u64,
+    pub grown_files: u64,
+    /// Current size of other changed files (rewritten, moved, smaller).
+    pub other_bytes: u64,
+    pub other_files: u64,
+    /// Folders sorted by new space, then by total changed size.
+    pub folders: Vec<FolderSummary>,
+    /// Paths of files that were deleted, or no longer exist, during the period.
+    pub deleted: Vec<String>,
+    /// Number of deleted or missing entries.
     pub gone_count: u64,
     /// Changed files that Windows would not let us open (protected or locked).
     pub unreadable_count: u64,
@@ -585,6 +613,73 @@ struct Agg {
     latest_ft: i64,
     latest_reason: u32,
     reasons: u32,
+    /// Last file name seen in the journal. Used for files that no longer exist.
+    name: String,
+    parent_frn: u64,
+    attrs: u32,
+}
+
+fn record_name(
+    buf: &[u8],
+    record_offset: usize,
+    record_length: usize,
+    len_pos: usize,
+    off_pos: usize,
+) -> String {
+    let name_len = read_u16(buf, record_offset + len_pos) as usize;
+    let name_off = read_u16(buf, record_offset + off_pos) as usize;
+    let start = record_offset + name_off;
+    let end = start + name_len;
+    if name_len == 0
+        || name_len % 2 != 0
+        || end > record_offset + record_length
+        || end > buf.len()
+    {
+        return String::new();
+    }
+    let units: Vec<u16> = (start..end)
+        .step_by(2)
+        .map(|pos| u16::from_le_bytes([buf[pos], buf[pos + 1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn kind_rank(kind: ChangeKind) -> u8 {
+    match kind {
+        ChangeKind::Created => 0,
+        ChangeKind::Grew => 1,
+        ChangeKind::Shrunk => 2,
+        ChangeKind::Rewritten => 3,
+        ChangeKind::Moved => 4,
+        ChangeKind::Linked => 5,
+        ChangeKind::Changed => 6,
+    }
+}
+
+fn deleted_path(
+    volume: HANDLE,
+    cache: &mut HashMap<u64, Option<String>>,
+    parent_frn: u64,
+    name: &str,
+) -> String {
+    let parent = if let Some(cached) = cache.get(&parent_frn) {
+        cached.clone()
+    } else {
+        let resolved = match lookup_file(volume, parent_frn) {
+            Lookup::Found { path, .. } => Some(path),
+            _ => None,
+        };
+        cache.insert(parent_frn, resolved.clone());
+        resolved
+    };
+    if name.is_empty() {
+        return parent.unwrap_or_else(|| "unknown file".to_string());
+    }
+    match parent {
+        Some(parent) if parent.ends_with('\\') => format!("{parent}{name}"),
+        Some(parent) => format!("{parent}\\{name}"),
+        None => name.to_string(),
+    }
 }
 
 /// Scans one drive's journal for changes in `[start_ms, end_ms]` (Unix milliseconds).
@@ -667,33 +762,40 @@ pub fn scan_drive(
                 records_read += 1;
 
                 let major_version = read_u16(&buffer, offset + 4);
-                let (frn, timestamp_ft, reason) = match major_version {
-                    2 => (
-                        read_u64(&buffer, offset + 8),
-                        read_i64(&buffer, offset + 32),
-                        read_u32(&buffer, offset + 40),
-                    ),
-                    3 if record_length >= 76 => (
-                        // NTFS normally uses V2 records. If 128-bit IDs are enabled,
-                        // keep the low 64 bits, which OpenFileById accepts for local files.
-                        read_u64(&buffer, offset + 8),
-                        read_i64(&buffer, offset + 48),
-                        read_u32(&buffer, offset + 56),
-                    ),
-                    _ => {
-                        offset += record_length;
-                        continue;
-                    }
-                };
+                // Field positions depend on the record version.
+                let (parent_pos, time_pos, reason_pos, attrs_pos, name_len_pos, name_off_pos) =
+                    match major_version {
+                        2 => (16, 32, 40, 52, 56, 58),
+                        3 if record_length >= 76 => (24, 48, 56, 68, 72, 74),
+                        _ => {
+                            offset += record_length;
+                            continue;
+                        }
+                    };
+                let frn = read_u64(&buffer, offset + 8);
+                let timestamp_ft = read_i64(&buffer, offset + time_pos);
+                let reason = read_u32(&buffer, offset + reason_pos);
+                let attrs = read_u32(&buffer, offset + attrs_pos);
 
                 if timestamp_ft >= start_ft && timestamp_ft <= end_ft {
                     let relevant = reason & RELEVANT_REASONS;
                     if relevant != 0 && frn != 0 {
                         let entry = changes.entry(frn).or_default();
                         entry.reasons |= relevant;
-                        if timestamp_ft >= entry.latest_ft {
-                            entry.latest_ft = timestamp_ft;
-                            entry.latest_reason = reason;
+                        if timestamp_ft >= entry.latest_ft || entry.name.is_empty() {
+                            if timestamp_ft > entry.latest_ft {
+                                entry.latest_ft = timestamp_ft;
+                                entry.latest_reason = reason;
+                            }
+                            entry.attrs = attrs;
+                            entry.parent_frn = read_u64(&buffer, offset + parent_pos);
+                            entry.name = record_name(
+                                &buffer,
+                                offset,
+                                record_length,
+                                name_len_pos,
+                                name_off_pos,
+                            );
                         }
                     }
                 }
@@ -710,7 +812,8 @@ pub fn scan_drive(
         progress(0, total_to_check);
 
         let mut files = Vec::new();
-        let mut gone_count = 0u64;
+        let mut deleted = Vec::new();
+        let mut parent_cache: HashMap<u64, Option<String>> = HashMap::new();
         let mut unreadable_count = 0u64;
 
         for (index, (frn, agg)) in changes.into_iter().enumerate() {
@@ -718,15 +821,33 @@ pub fn scan_drive(
                 progress(index as u64, total_to_check);
             }
 
+            // Folder entries hold no file data.
+            if agg.attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                continue;
+            }
+            let journal_name = agg.name.trim().to_string();
+
             match lookup_file(volume, frn) {
-                Lookup::Gone => gone_count += 1,
+                Lookup::Gone => {
+                    deleted.push(deleted_path(
+                        volume,
+                        &mut parent_cache,
+                        agg.parent_frn,
+                        &journal_name,
+                    ));
+                }
                 Lookup::Unreadable => unreadable_count += 1,
                 Lookup::Found { path, size } => {
                     if agg.latest_reason & R_FILE_DELETE != 0 {
-                        gone_count += 1;
+                        deleted.push(deleted_path(
+                            volume,
+                            &mut parent_cache,
+                            agg.parent_frn,
+                            &journal_name,
+                        ));
                         continue;
                     }
-                    // Directories and empty files hold no file data.
+                    // Empty files hold no file data.
                     if size == 0 {
                         continue;
                     }
@@ -748,7 +869,79 @@ pub fn scan_drive(
         }
         progress(total_to_check, total_to_check);
 
-        files.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+        // NTFS keeps its own deleted records under \$Extend; they are not user files.
+        let extend_prefix = format!("{}\\$Extend\\", drive.letter).to_ascii_lowercase();
+        deleted.retain(|path| !path.to_ascii_lowercase().starts_with(&extend_prefix));
+        deleted.sort();
+        deleted.dedup();
+        let gone_count = deleted.len() as u64;
+
+        // New files first, then files that grew, then the rest. Biggest first in each group.
+        files.sort_by(|a, b| {
+            kind_rank(a.kind)
+                .cmp(&kind_rank(b.kind))
+                .then_with(|| b.size.cmp(&a.size))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+
+        let mut new_bytes = 0u64;
+        let mut new_files = 0u64;
+        let mut grown_bytes = 0u64;
+        let mut grown_files = 0u64;
+        let mut other_bytes = 0u64;
+        let mut other_files = 0u64;
+        let mut folder_map: HashMap<String, FolderSummary> = HashMap::new();
+
+        for file in &files {
+            match file.kind {
+                ChangeKind::Created => {
+                    new_files += 1;
+                    new_bytes += file.size;
+                }
+                ChangeKind::Grew => {
+                    grown_files += 1;
+                    grown_bytes += file.size;
+                }
+                _ => {
+                    other_files += 1;
+                    other_bytes += file.size;
+                }
+            }
+
+            let folder = match file.path.rsplit_once('\\') {
+                Some((dir, _)) if dir.len() == 2 && dir.ends_with(':') => format!("{dir}\\"),
+                Some((dir, _)) => dir.to_string(),
+                None => drive.letter.clone(),
+            };
+            let entry = folder_map
+                .entry(folder.clone())
+                .or_insert_with(|| FolderSummary {
+                    folder,
+                    new_bytes: 0,
+                    new_files: 0,
+                    grown_bytes: 0,
+                    total_bytes: 0,
+                    files: 0,
+                });
+            entry.files += 1;
+            entry.total_bytes += file.size;
+            match file.kind {
+                ChangeKind::Created => {
+                    entry.new_files += 1;
+                    entry.new_bytes += file.size;
+                }
+                ChangeKind::Grew => entry.grown_bytes += file.size,
+                _ => {}
+            }
+        }
+
+        let mut folders: Vec<FolderSummary> = folder_map.into_values().collect();
+        folders.sort_by(|a, b| {
+            b.new_bytes
+                .cmp(&a.new_bytes)
+                .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+                .then_with(|| a.folder.cmp(&b.folder))
+        });
         let total_bytes: u64 = files.iter().map(|file| file.size).sum();
 
         Ok(ScanResult {
@@ -756,6 +949,14 @@ pub fn scan_drive(
             end_ms,
             total_bytes,
             files,
+            new_bytes,
+            new_files,
+            grown_bytes,
+            grown_files,
+            other_bytes,
+            other_files,
+            folders,
+            deleted,
             gone_count,
             unreadable_count,
             journal_first_ms,

@@ -2,7 +2,7 @@
 
 **See what filled your drive, and when.**
 
-Your drive was fine yesterday. Today it is full. FoldTrace reads the change history Windows already keeps on each NTFS drive, then shows which files still hold space and changed during the last hour, the last day, a specific day, a week, or any custom period.
+Your drive was fine yesterday. Today it is full. FoldTrace reads the change history Windows already keeps on each NTFS drive. It shows where the space went in the last hour, the last day, a specific day, a week, or any custom period.
 
 ![FoldTrace screenshot](docs/screenshot.png)
 
@@ -11,21 +11,24 @@ Your drive was fine yesterday. Today it is full. FoldTrace reads the change hist
 FoldTrace does not walk your disk. It does not run a background service. It does not build its own file index and it does not upload anything.
 
 - **No full disk scan.** It reads the NTFS Change Journal (USN journal), a compact log Windows already writes when files change.
-- **On demand.** Nothing runs until you open the app and press Scan. When you close it, nothing is left running.
+- **On demand.** Nothing runs until you open the app. It scans the selected drive once at startup, then again when you change the drive or the period. When you close it, nothing is left running.
 - **One pass per scan.** Each journal record is read once in a 1 MB buffer. Records are grouped by file ID in memory, then the app asks Windows for the current size of each file that still exists.
 - **No cache or database.** Results live in memory only. There are no temporary index files to grow over time.
 
 ## Features
 
 - Works on each local NTFS partition separately. Pick the drive from the drive cards.
-- Shows free space and usage for every local NTFS drive.
+- Shows free space, used space, and usage for every local NTFS drive.
+- The app scans the selected drive as soon as it opens. You do not need to press anything to see the first answer.
+- Four summary cards answer the main question: size of **new files**, files that **grew**, **other changes**, and number of **deleted files**.
+- **Where the space went** view (default): folders sorted by the size of new files. Each row shows the folder path, new-file size, number of new files, total changed size, and a bar. Click a folder to open it in File Explorer.
+- **Files** view: every changed file, new files first, then files that grew, then the rest. Each row shows the file name, full path, change type, last change time (relative and absolute), size, and its share of the total. The **Open** button jumps to the file in File Explorer.
+- **Deleted** view: paths of files that were deleted in the period.
 - Presets: **Last hour**, **Last 6 hours**, **Last 24 hours**, **Last 7 days**, **Last 30 days**.
 - Custom period with local date and time: scan a specific day, a weekend, a work week, or any exact range. Quick buttons: **Today**, **Yesterday**, **This week**, **Last week**.
-- Results are sorted by current file size. Each row shows the file name, full path, change type, last change time (relative and absolute), size, and its share of the total.
 - Change types: Created, Grew, Rewritten, Shrank, Moved, Linked, Changed.
-- **Open** button jumps to the selected file in File Explorer.
 - Shows how far back the drive's journal goes and warns when your period starts before the oldest record.
-- Counts files that were deleted or moved away, and protected files that Windows would not open.
+- Counts protected files that Windows would not open, and shows the scan time and the number of journal records read.
 
 ## How it works
 
@@ -33,7 +36,8 @@ FoldTrace does not walk your disk. It does not run a background service. It does
 2. FoldTrace opens the volume as an administrator and queries its USN journal.
 3. It reads the journal from the oldest valid record to the newest, keeping only records with size-related reasons and timestamps inside your period.
 4. Records are grouped by NTFS file ID. For each file that still exists, FoldTrace opens it by file ID, reads its current size, and gets its current path.
-5. Files are sorted by size and shown in the app.
+5. Files are grouped by folder and by change type. Folders are sorted by new-file size, and the app shows the totals in the summary cards and the folder view.
+6. For deleted files, FoldTrace keeps the file name from the journal and looks up the parent folder path. The Deleted view lists these paths.
 
 Windows Search index, MFT scanners, and tools like WizTree are good at finding what is big **now**. They do not tell you what changed **when**. The USN journal is the part of NTFS built for that question, and Windows already maintains it.
 
@@ -95,8 +99,9 @@ It prints one line per drive with the number of files, total size, gone and lock
 The journal records **when** a file changed, its file ID, and **why** it changed. It does not store the file's size or the number of bytes added. FoldTrace is honest about this:
 
 - **Sizes are current file sizes**, not the exact number of bytes added during the period. If a 2 GB file was created before your period and one byte was written to it during the period, the row shows 2 GB. The change type is **Grew** or **Rewritten**, not **Created**.
-- **Created** means the journal contains a create record for that file inside the period. This is the strongest sign that the file took new space during the period.
-- **Gone / deleted files show no size.** If a file was deleted inside the period and no longer exists, Windows no longer has a handle to read its size from. FoldTrace counts these files instead of guessing.
+- **Created** means the journal contains a create record for that file inside the period. This is the strongest sign that the file took new space during the period. The **NEW FILES** card and the **NEW FILES** column add up the current sizes of created files.
+- **Files that grew** and **other changes** show the current size of those files. The amount they grew by is not in the journal, so the app does not guess it.
+- **Deleted files show no size.** If a file was deleted inside the period and no longer exists, Windows no longer has a handle to read its size from. FoldTrace shows the path from the journal record instead of guessing. NTFS internal entries under `$Extend` are left out.
 - **Hard links are counted once** per file ID. Alternate data streams are folded into their base file.
 - **Journal history is limited.** Windows keeps a rolling journal with a fixed maximum size. Busy drives can overwrite old records in hours or days. The app reads the oldest record still present and shows its date. If your period starts earlier, FoldTrace shows a warning and lists only changes the journal still knows about.
 - **Protected or locked files may be skipped.** These are counted as **locked** in the results. Running as administrator keeps this number small.

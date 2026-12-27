@@ -13,7 +13,7 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, CentralPanel, Color32, CornerRadius, CursorIcon, FontId, Frame,
     Layout, Margin, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
 };
-use usn::{ChangeKind, DriveInfo, FileChange, ScanResult};
+use usn::{ChangeKind, DriveInfo, FileChange, FolderSummary, ScanResult};
 
 const BG: Color32 = Color32::from_rgb(8, 13, 21);
 const CARD: Color32 = Color32::from_rgb(15, 24, 38);
@@ -40,6 +40,9 @@ const TRACK: Color32 = Color32::from_rgb(26, 40, 58);
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
 const ROW_HEIGHT: f32 = 62.0;
+const FOLDER_ROW_HEIGHT: f32 = 54.0;
+const FOLDER_LIMIT: usize = 200;
+const DELETED_ROW_HEIGHT: f32 = 30.0;
 
 fn main() -> eframe::Result<()> {
     // Reading the NTFS journal needs administrator rights. Re-launch through
@@ -265,6 +268,7 @@ struct FoldTraceApp {
     result: Option<ScanResult>,
     error: Option<String>,
     is_admin: bool,
+    view: ResultView,
 }
 
 impl FoldTraceApp {
@@ -286,6 +290,7 @@ impl FoldTraceApp {
             result: None,
             error: None,
             is_admin: usn::is_elevated(),
+            view: ResultView::Folders,
         };
         if !app.drives.is_empty() {
             app.start_scan(&cc.egui_ctx);
@@ -429,7 +434,7 @@ impl FoldTraceApp {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
-            ui.add_space(10.0);
+            ui.add_space(8.0);
         }
 
         if self.drives.is_empty() {
@@ -441,8 +446,10 @@ impl FoldTraceApp {
             return;
         }
 
-        self.drive_section_ui(ui);
-        self.period_section_ui(ui);
+        self.drive_row_ui(ui);
+        ui.add_space(6.0);
+        self.period_row_ui(ui);
+        ui.add_space(10.0);
         self.results_area_ui(ui);
     }
 
@@ -477,16 +484,14 @@ impl FoldTraceApp {
         ui.add_space(14.0);
     }
 
-    fn drive_section_ui(&mut self, ui: &mut Ui) {
-        section_title(ui, "1", "Choose a drive");
-        ui.add_space(2.0);
-
+    fn drive_row_ui(&mut self, ui: &mut Ui) {
         let drives = self.drives.clone();
         let clickable = !self.scanning;
         let mut chosen: Option<usize> = None;
 
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            row_label(ui, "DRIVE", 60.0);
             for (index, drive) in drives.iter().enumerate() {
                 let response = drive_card(ui, drive, index == self.selected_drive, clickable);
                 if clickable && response.clicked() {
@@ -499,19 +504,16 @@ impl FoldTraceApp {
             self.selected_drive = index;
             self.start_scan(ui.ctx());
         }
-        ui.add_space(14.0);
     }
 
-    fn period_section_ui(&mut self, ui: &mut Ui) {
-        section_title(ui, "2", "Choose a time period");
-        ui.add_space(2.0);
-
+    fn period_row_ui(&mut self, ui: &mut Ui) {
         let enabled = !self.scanning;
         let valid = self.custom_valid();
         let mut apply = false;
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(7.0, 8.0);
+            row_label(ui, "WHEN", 34.0);
             for period in Period::ALL {
                 if chip(ui, period.label(), self.period == period, enabled) {
                     self.period = period;
@@ -524,11 +526,12 @@ impl FoldTraceApp {
                 }
             });
         });
-        ui.add_space(6.0);
 
         if self.period == Period::Custom {
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                row_label(ui, "", 28.0);
                 ui.label(RichText::new("From").size(12.0).color(MUTED));
                 ui.add_enabled(
                     enabled,
@@ -570,7 +573,7 @@ impl FoldTraceApp {
             } else if let Some((start, end)) = self.custom_range() {
                 ui.label(
                     RichText::new(format!(
-                        "Local time: {} to {}. Press Scan to apply.",
+                        "Local time: {} to {}. Press Scan this drive to apply.",
                         format_timestamp(start, "%b %d, %Y %H:%M"),
                         format_timestamp(end, "%b %d, %Y %H:%M")
                     ))
@@ -578,20 +581,11 @@ impl FoldTraceApp {
                     .color(FAINT),
                 );
             }
-        } else {
-            ui.label(
-                RichText::new(
-                    "Reads the NTFS change journal Windows already keeps. No full disk scan and no background indexing.",
-                )
-                .size(12.0)
-                .color(FAINT),
-            );
         }
 
         if apply {
             self.start_scan(ui.ctx());
         }
-        ui.add_space(12.0);
     }
 
     fn results_area_ui(&mut self, ui: &mut Ui) {
@@ -604,7 +598,7 @@ impl FoldTraceApp {
             return;
         }
         if let Some(result) = &self.result {
-            results_ui(ui, result);
+            results_ui(ui, result, &mut self.view);
             return;
         }
         info_card(
@@ -664,6 +658,13 @@ impl FoldTraceApp {
                 );
             });
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResultView {
+    Folders,
+    Files,
+    Deleted,
 }
 
 #[derive(Clone, Copy)]
@@ -735,13 +736,6 @@ fn badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
         });
 }
 
-fn section_title(ui: &mut Ui, number: &str, text: &str) {
-    ui.horizontal(|ui| {
-        badge(ui, number, ACCENT, ACCENT_DIM);
-        ui.label(RichText::new(text).size(14.0).strong().color(TEXT));
-    });
-}
-
 fn chip(ui: &mut Ui, text: &str, selected: bool, enabled: bool) -> bool {
     let (fill, color, border) = if selected {
         (ACCENT_DIM, ACCENT, ACCENT)
@@ -781,8 +775,19 @@ fn scan_button(ui: &mut Ui, enabled: bool) -> Response {
     ui.add_enabled(enabled, button)
 }
 
+fn row_label(ui: &mut Ui, text: &str, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(52.0, height), Sense::hover());
+    ui.painter().text(
+        pos2(rect.left() + 2.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(10.0),
+        FAINT,
+    );
+}
+
 fn drive_card(ui: &mut Ui, drive: &DriveInfo, selected: bool, enabled: bool) -> Response {
-    let size = vec2(208.0, 76.0);
+    let size = vec2(200.0, 60.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(size, sense);
     if enabled && response.hovered() {
@@ -804,48 +809,48 @@ fn drive_card(ui: &mut Ui, drive: &DriveInfo, selected: bool, enabled: bool) -> 
     } else {
         BORDER
     };
-    let corner = CornerRadius::same(14);
+    let corner = CornerRadius::same(13);
     painter.rect_filled(rect, corner, fill);
     painter.rect_stroke(rect, corner, Stroke::new(1.0_f32, border), StrokeKind::Inside);
 
-    let left = rect.left() + 14.0;
-    let right = rect.right() - 14.0;
+    let left = rect.left() + 13.0;
+    let right = rect.right() - 13.0;
     let top = rect.top();
 
     painter.text(
-        pos2(left, top + 10.0),
+        pos2(left, top + 8.0),
         Align2::LEFT_TOP,
         &drive.letter,
-        FontId::proportional(18.0),
+        FontId::proportional(16.0),
         if selected { ACCENT } else { TEXT },
     );
 
     let free_label = format!("{} free", human_bytes(drive.free_bytes));
-    let free_width = free_label.chars().count() as f32 * 6.4;
-    let label_width = (right - left - 38.0 - free_width - 8.0).max(30.0);
-    let label = truncate_end(&drive.label, (label_width / 6.6) as usize);
+    let free_width = free_label.chars().count() as f32 * 6.0;
+    let label_width = (right - left - 32.0 - free_width - 8.0).max(24.0);
+    let label = truncate_end(&drive.label, (label_width / 6.2) as usize);
     painter.text(
-        pos2(left + 38.0, top + 14.0),
+        pos2(left + 30.0, top + 10.0),
         Align2::LEFT_TOP,
         label,
-        FontId::proportional(11.5),
+        FontId::proportional(11.0),
         MUTED,
     );
     painter.text(
-        pos2(right, top + 14.0),
+        pos2(right, top + 10.0),
         Align2::RIGHT_TOP,
         free_label,
-        FontId::proportional(11.5),
+        FontId::proportional(11.0),
         MUTED,
     );
 
+    let used_bytes = drive.total_bytes.saturating_sub(drive.free_bytes);
     let used_fraction = if drive.total_bytes > 0 {
-        ((drive.total_bytes - drive.free_bytes) as f64 / drive.total_bytes as f64).clamp(0.0, 1.0)
-            as f32
+        (used_bytes as f64 / drive.total_bytes as f64).clamp(0.0, 1.0) as f32
     } else {
         0.0
     };
-    let bar_rect = Rect::from_min_size(pos2(left, top + 44.0), vec2(right - left, 5.0));
+    let bar_rect = Rect::from_min_size(pos2(left, top + 31.0), vec2(right - left, 5.0));
     painter.rect_filled(bar_rect, CornerRadius::same(2), TRACK);
     let fill_width = (bar_rect.width() * used_fraction).max(0.0);
     if fill_width > 0.5 {
@@ -863,11 +868,16 @@ fn drive_card(ui: &mut Ui, drive: &DriveInfo, selected: bool, enabled: bool) -> 
         );
     }
 
+    let bottom = format!(
+        "{} used · {}% full",
+        human_bytes(used_bytes),
+        (used_fraction * 100.0).round() as u32
+    );
     painter.text(
-        pos2(left, top + 55.0),
+        pos2(left, top + 40.0),
         Align2::LEFT_TOP,
-        format!("{}% full", (used_fraction * 100.0).round() as u32),
-        FontId::proportional(10.5),
+        truncate_end(&bottom, ((right - left) / 5.4) as usize),
+        FontId::proportional(10.0),
         FAINT,
     );
 
@@ -971,7 +981,7 @@ fn stat_card(
         Align2::LEFT_TOP,
         truncate_end(value, max_chars),
         FontId::proportional(24.0),
-        if label.contains("SPACE") { accent } else { TEXT },
+        if label == "NEW FILES" { accent } else { TEXT },
     );
     painter.text(
         pos2(left, rect.top() + 62.0),
@@ -982,58 +992,43 @@ fn stat_card(
     );
 }
 
-fn results_ui(ui: &mut Ui, result: &ScanResult) {
+fn results_ui(ui: &mut Ui, result: &ScanResult, view: &mut ResultView) {
     let now_ms = Utc::now().timestamp_millis();
     let gap = 10.0;
     let card_width = ((ui.available_width() - gap * 3.0) / 4.0).max(150.0);
-
-    let largest_value = result
-        .files
-        .first()
-        .map(|file| human_bytes(file.size))
-        .unwrap_or_else(|| "None".to_string());
-    let largest_sub = result
-        .files
-        .first()
-        .map(|file| file.name.clone())
-        .unwrap_or_else(|| "No files with data changes".to_string());
-    let files_sub = format!(
-        "{} gone · {} locked",
-        result.gone_count, result.unreadable_count
-    );
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(gap, 0.0);
         stat_card(
             ui,
             card_width,
-            "SPACE HELD BY CHANGED FILES",
-            &human_bytes(result.total_bytes),
-            &range_label(result.start_ms, result.end_ms),
+            "NEW FILES",
+            &human_bytes(result.new_bytes),
+            &format!("{} created in this period", result.new_files),
             ACCENT,
         );
         stat_card(
             ui,
             card_width,
-            "FILES CHANGED",
-            &result.files.len().to_string(),
-            &files_sub,
-            BLUE,
-        );
-        stat_card(
-            ui,
-            card_width,
-            "LARGEST FILE",
-            &largest_value,
-            &largest_sub,
+            "FILES THAT GREW",
+            &human_bytes(result.grown_bytes),
+            &format!("{} files · size now", result.grown_files),
             AMBER,
         );
         stat_card(
             ui,
             card_width,
-            "SCAN TIME",
-            &format_scan_time(result.duration_ms),
-            &format!("{} journal records read", result.records_read),
+            "OTHER CHANGES",
+            &human_bytes(result.other_bytes),
+            &format!("{} files · size now", result.other_files),
+            BLUE,
+        );
+        stat_card(
+            ui,
+            card_width,
+            "DELETED FILES",
+            &result.deleted.len().to_string(),
+            "Windows does not keep their size",
             PURPLE,
         );
     });
@@ -1043,7 +1038,7 @@ fn results_ui(ui: &mut Ui, result: &ScanResult) {
         let message = match result.journal_first_ms {
             Some(first) if result.partial => {
                 let mut text = format!(
-                    "Windows keeps only recent journal history. The oldest record on this drive is from {}. Changes before that are not available.",
+                    "Windows keeps only recent journal history. The oldest change on this drive is from {}. FoldTrace does not see changes before that.",
                     format_timestamp(first, "%b %d, %Y %H:%M")
                 );
                 if result.files.is_empty() {
@@ -1062,7 +1057,7 @@ fn results_ui(ui: &mut Ui, result: &ScanResult) {
                 .fill(AMBER_BG)
                 .corner_radius(CornerRadius::same(12))
                 .stroke(Stroke::new(1.0_f32, AMBER_BORDER))
-                .inner_margin(Margin::symmetric(16, 9))
+                .inner_margin(Margin::symmetric(16, 8))
                 .show(ui, |ui| {
                     ui.add(
                         egui::Label::new(RichText::new(message).size(12.0).color(AMBER)).wrap(),
@@ -1072,7 +1067,11 @@ fn results_ui(ui: &mut Ui, result: &ScanResult) {
         }
     }
 
-    let card_height = ui.available_height().max(120.0);
+    if result.deleted.is_empty() && *view == ResultView::Deleted {
+        *view = ResultView::Folders;
+    }
+
+    let card_height = ui.available_height().max(140.0);
     Frame::NONE
         .fill(CARD)
         .corner_radius(CornerRadius::same(16))
@@ -1080,59 +1079,295 @@ fn results_ui(ui: &mut Ui, result: &ScanResult) {
         .inner_margin(Margin::same(0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_height((card_height - 2.0).max(80.0));
-            ui.add_space(12.0);
+            ui.set_height((card_height - 2.0).max(110.0));
+            ui.add_space(11.0);
             ui.horizontal(|ui| {
-                ui.add_space(18.0);
-                ui.label(
-                    RichText::new("What changed")
-                        .size(16.0)
-                        .strong()
-                        .color(TEXT),
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(format!(
-                        "{} files with data changes",
-                        result.files.len()
-                    ))
-                    .size(11.5)
-                    .color(MUTED),
-                );
+                ui.add_space(16.0);
+                ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                if tab_button(ui, "Where the space went", *view == ResultView::Folders) {
+                    *view = ResultView::Folders;
+                }
+                if tab_button(ui, &format!("Files ({})", result.files.len()), *view == ResultView::Files) {
+                    *view = ResultView::Files;
+                }
+                if !result.deleted.is_empty()
+                    && tab_button(ui, &format!("Deleted ({})", result.deleted.len()), *view == ResultView::Deleted)
+                {
+                    *view = ResultView::Deleted;
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(18.0);
-                    ui.label(
-                        RichText::new("Sizes are current file sizes")
-                            .size(11.0)
-                            .color(FAINT),
+                    ui.add_space(16.0);
+                    let mut meta = format!(
+                        "{} · scanned in {}",
+                        range_label(result.start_ms, result.end_ms),
+                        format_scan_time(result.duration_ms)
                     );
+                    meta.push_str(&format!(" · {} journal records", result.records_read));
+                    if result.unreadable_count > 0 {
+                        meta.push_str(&format!(" · {} locked", result.unreadable_count));
+                    }
+                    ui.label(RichText::new(meta).size(11.0).color(FAINT));
                 });
             });
-            ui.add_space(5.0);
-            column_header(ui);
-            ui.add_space(2.0);
+            ui.add_space(8.0);
 
-            if result.files.is_empty() {
-                empty_results_ui(ui, result);
-            } else {
-                let scroll_height = ui.available_height().max(60.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ScrollArea::vertical()
-                    .max_height(scroll_height)
-                    .auto_shrink([false, false])
-                    .show_rows(ui, ROW_HEIGHT, result.files.len(), |ui, range| {
-                        for index in range {
-                            file_row(
-                                ui,
-                                &result.files[index],
-                                result.total_bytes,
-                                index,
-                                now_ms,
-                            );
-                        }
+            match *view {
+                ResultView::Folders => {
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        ui.label(
+                            RichText::new(
+                                "Folders sorted by size of new files. Click one to open it in File Explorer.",
+                            )
+                            .size(11.0)
+                            .color(FAINT),
+                        );
                     });
+                    ui.add_space(4.0);
+                    folder_header(ui);
+                    ui.add_space(1.0);
+                    if result.folders.is_empty() {
+                        empty_results_ui(ui, result);
+                    } else {
+                        let max_total = result
+                            .folders
+                            .iter()
+                            .map(|folder| folder.total_bytes)
+                            .max()
+                            .unwrap_or(1)
+                            .max(1);
+                        let scroll_height = ui.available_height().max(60.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let shown = result.folders.len().min(FOLDER_LIMIT);
+                        ScrollArea::vertical()
+                            .id_salt("folders")
+                            .max_height(scroll_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for folder in result.folders.iter().take(shown) {
+                                    folder_row(ui, folder, max_total);
+                                }
+                                if result.folders.len() > shown {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Showing the top {} of {} folders by new files.",
+                                                shown,
+                                                result.folders.len()
+                                            ))
+                                            .size(11.0)
+                                            .color(FAINT),
+                                        );
+                                    });
+                                }
+                            });
+                    }
+                }
+                ResultView::Files => {
+                    if result.files.is_empty() {
+                        empty_results_ui(ui, result);
+                    } else {
+                        column_header(ui);
+                        ui.add_space(2.0);
+                        let scroll_height = ui.available_height().max(60.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ScrollArea::vertical()
+                            .id_salt("files")
+                            .max_height(scroll_height)
+                            .auto_shrink([false, false])
+                            .show_rows(ui, ROW_HEIGHT, result.files.len(), |ui, range| {
+                                for index in range {
+                                    file_row(
+                                        ui,
+                                        &result.files[index],
+                                        result.total_bytes,
+                                        index,
+                                        now_ms,
+                                    );
+                                }
+                            });
+                    }
+                }
+                ResultView::Deleted => {
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        ui.label(
+                            RichText::new(
+                                "Files deleted in this period. Windows does not keep the size of deleted files.",
+                            )
+                            .size(11.0)
+                            .color(FAINT),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    let scroll_height = ui.available_height().max(60.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ScrollArea::vertical()
+                        .id_salt("deleted")
+                        .max_height(scroll_height)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, DELETED_ROW_HEIGHT, result.deleted.len(), |ui, range| {
+                            for index in range {
+                                deleted_row(ui, &result.deleted[index]);
+                            }
+                        });
+                }
             }
         });
+}
+
+fn tab_button(ui: &mut Ui, text: &str, selected: bool) -> bool {
+    let button = egui::Button::new(
+        RichText::new(text)
+            .size(12.5)
+            .strong()
+            .color(if selected { ON_ACCENT } else { MUTED }),
+    )
+    .fill(if selected { ACCENT } else { Color32::TRANSPARENT })
+    .stroke(if selected {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0_f32, BORDER)
+    })
+    .corner_radius(CornerRadius::same(9))
+    .min_size(vec2(0.0, 30.0));
+    ui.add(button).clicked()
+}
+
+fn folder_header(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let left = rect.left() + 18.0;
+    let right = rect.right() - 16.0;
+    let now_right = right - 4.0;
+    let now_left = now_right - 104.0;
+    let new_right = now_left - 14.0;
+    let y = rect.center().y;
+    let font = FontId::proportional(9.5);
+    painter.text(pos2(left, y), Align2::LEFT_CENTER, "FOLDER", font.clone(), FAINT);
+    painter.text(pos2(new_right, y), Align2::RIGHT_CENTER, "NEW FILES", font.clone(), FAINT);
+    painter.text(pos2(now_right, y), Align2::RIGHT_CENTER, "SIZE NOW", font, FAINT);
+}
+
+fn folder_row(ui: &mut Ui, folder: &FolderSummary, max_total: u64) {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, FOLDER_ROW_HEIGHT), Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let painter = ui.painter_at(rect);
+    if response.hovered() {
+        let highlight = rect.shrink2(vec2(6.0, 2.0));
+        painter.rect_filled(highlight, CornerRadius::same(10), CARD_HOVER);
+    }
+
+    let left = rect.left() + 18.0;
+    let right = rect.right() - 16.0;
+    let top = rect.top();
+    let now_right = right - 4.0;
+    let now_left = now_right - 104.0;
+    let new_right = now_left - 14.0;
+    let new_left = new_right - 112.0;
+    let path_right = (new_left - 16.0).max(left + 80.0);
+    let path_width = (path_right - left).max(60.0);
+
+    let path_clip = Rect::from_min_max(pos2(left, rect.top()), pos2(path_right, rect.bottom())).intersect(rect);
+    let text_painter = painter.with_clip_rect(path_clip);
+    let path = truncate_start(&folder.folder, (path_width / 7.0).max(8.0) as usize);
+    text_painter.text(
+        pos2(left, top + 8.0),
+        Align2::LEFT_TOP,
+        path,
+        FontId::proportional(13.5),
+        TEXT,
+    );
+
+    let sub = if folder.new_files > 0 {
+        format!("{} new files · {} changed files", folder.new_files, folder.files)
+    } else {
+        format!("{} changed files", folder.files)
+    };
+    text_painter.text(
+        pos2(left, top + 28.0),
+        Align2::LEFT_TOP,
+        truncate_end(&sub, (path_width / 5.9).max(10.0) as usize),
+        FontId::proportional(10.5),
+        MUTED,
+    );
+
+    // Bar: all changed size in a dim tone, the new-file part in accent.
+    let bar_rect = Rect::from_min_max(pos2(left, top + 45.0), pos2(path_right, top + 48.0));
+    painter.rect_filled(bar_rect, CornerRadius::same(2), TRACK);
+    let share = |bytes: u64| -> f32 {
+        if max_total > 0 {
+            (bytes as f64 / max_total as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        }
+    };
+    let total_share = share(folder.total_bytes);
+    if total_share > 0.0 {
+        let bar_width = (bar_rect.width() * total_share).max(2.0).min(bar_rect.width());
+        let fill = Rect::from_min_size(bar_rect.min, vec2(bar_width, bar_rect.height()));
+        painter.rect_filled(fill, CornerRadius::same(2), Color32::from_rgb(40, 82, 116));
+    }
+    let new_share = share(folder.new_bytes);
+    if new_share > 0.0 {
+        let bar_width = (bar_rect.width() * new_share).max(2.0).min(bar_rect.width());
+        let fill = Rect::from_min_size(bar_rect.min, vec2(bar_width, bar_rect.height()));
+        painter.rect_filled(fill, CornerRadius::same(2), ACCENT);
+    }
+
+    if folder.new_bytes > 0 {
+        painter.text(
+            pos2(new_right, top + 9.0),
+            Align2::RIGHT_TOP,
+            format!("+{}", human_bytes(folder.new_bytes)),
+            FontId::proportional(14.5),
+            ACCENT,
+        );
+    } else {
+        painter.text(
+            pos2(new_right, top + 9.0),
+            Align2::RIGHT_TOP,
+            "—",
+            FontId::proportional(14.5),
+            FAINT,
+        );
+    }
+    painter.text(
+        pos2(now_right, top + 11.0),
+        Align2::RIGHT_TOP,
+        human_bytes(folder.total_bytes),
+        FontId::proportional(12.0),
+        MUTED,
+    );
+
+    if response.clicked() {
+        open_folder(&folder.folder);
+    }
+}
+
+fn deleted_row(ui: &mut Ui, path: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), DELETED_ROW_HEIGHT), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let left = rect.left() + 18.0;
+    let right = rect.right() - 16.0;
+    let text = truncate_start(path, ((right - left) / 6.1).max(10.0) as usize);
+    painter.text(
+        pos2(left, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(12.0),
+        MUTED,
+    );
+}
+
+fn open_folder(path: &str) {
+    let _ = Command::new("explorer.exe")
+        .raw_arg(format!("\"{}\"", path))
+        .spawn();
 }
 
 fn column_header(ui: &mut Ui) {
@@ -1303,7 +1538,7 @@ fn empty_results_ui(ui: &mut Ui, result: &ScanResult) {
         };
         let detail = if result.gone_count > 0 {
             format!(
-                "{} files were deleted or moved away. Try a wider period to see other changes.",
+                "{} files were deleted in this period. Open the Deleted tab to see them. Try a wider period to see other changes.",
                 result.gone_count
             )
         } else if result.partial {

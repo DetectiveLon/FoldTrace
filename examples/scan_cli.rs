@@ -65,16 +65,32 @@ fn main() {
                     .map(|date| date.to_rfc3339())
                     .unwrap_or_else(|| "none".to_string());
                 println!(
-                    "OK files={} total={} gone={} locked={} records={} partial={} journal_first={} scan_ms={}",
+                    "OK files={} total={} new={}({}) grew={}({}) other={}({}) deleted={} locked={} folders={} records={} partial={} journal_first={} scan_ms={}",
                     result.files.len(),
                     human(result.total_bytes),
-                    result.gone_count,
+                    human(result.new_bytes),
+                    result.new_files,
+                    human(result.grown_bytes),
+                    result.grown_files,
+                    human(result.other_bytes),
+                    result.other_files,
+                    result.deleted.len(),
                     result.unreadable_count,
+                    result.folders.len(),
                     result.records_read,
                     result.partial,
                     oldest,
                     result.duration_ms
                 );
+                for folder in result.folders.iter().take(3) {
+                    println!(
+                        "    folder {:>10} new ({} new, {} changed)  {}",
+                        human(folder.new_bytes),
+                        folder.new_files,
+                        folder.files,
+                        folder.folder
+                    );
+                }
                 for file in result.files.iter().take(3) {
                     println!(
                         "    {:>10}  {:<9}  {}",
@@ -82,6 +98,9 @@ fn main() {
                         file.kind.label(),
                         file.path
                     );
+                }
+                for gone in result.deleted.iter().take(3) {
+                    println!("    deleted     {gone}");
                 }
             }
             Err(error) => println!("ERROR: {error}"),
